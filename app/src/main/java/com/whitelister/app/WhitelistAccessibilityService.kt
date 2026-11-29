@@ -189,6 +189,11 @@ class WhitelistAccessibilityService : AccessibilityService() {
     private var sawTopSinceBlockPress = false
     private var lastBlockFeedPressAt = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
+    // Home-tap retry while the bottom bar is hidden (see fallbackPressHome).
+    private var pressRetryAttempt = 0
+    private val pressRetryRunnable = Runnable {
+        fallbackPressHome(pressRetryAttempt)
+    }
     private val openFeedEvalRunnable = Runnable {
         evaluateBlockFeedOnOpen()
     }
@@ -586,12 +591,16 @@ class WhitelistAccessibilityService : AccessibilityService() {
     }
 
     private fun fallbackPressHome(attempt: Int = 0) {
+        // A new fallback supersedes any retry still pending from an earlier one.
+        mainHandler.removeCallbacks(pressRetryRunnable)
         val now = System.currentTimeMillis()
         // If we last pressed Home, IG is still mid pull-to-refresh (tray hidden): wait for the
         // tray to be seen at top again -- or for the hard settle timeout -- before pressing
         // again, otherwise every scroll event during the reload re-presses → refresh loop.
         // (The no-reload scroll-back is NOT gated: it cannot loop.)
-        if (attempt == 0 && !sawTopSinceBlockPress && now - lastBlockFeedPressAt < BLOCK_FEED_BOUNCE_SETTLE_MS) {
+        // Checked on retries too: the guard is only set by a real press, so a retry is held back
+        // only if some other path pressed Home meanwhile (refresh in progress -- don't re-press).
+        if (!sawTopSinceBlockPress && now - lastBlockFeedPressAt < BLOCK_FEED_BOUNCE_SETTLE_MS) {
             if (BuildConfig.DEBUG) Log.d(TAG, "BlockFeed: refresh-settle guard, skip Home tap")
             return
         }
@@ -613,7 +622,8 @@ class WhitelistAccessibilityService : AccessibilityService() {
         // hidden mid-scroll). Retry a few times while the feed is still on screen, so the snap
         // lands once the bar reappears instead of being dropped.
         if (attempt < BLOCK_FEED_PRESS_RETRIES && isFeedStillShown()) {
-            mainHandler.postDelayed({ fallbackPressHome(attempt + 1) }, BLOCK_FEED_PRESS_RETRY_MS)
+            pressRetryAttempt = attempt + 1
+            mainHandler.postDelayed(pressRetryRunnable, BLOCK_FEED_PRESS_RETRY_MS)
         } else if (BuildConfig.DEBUG) {
             Log.d(TAG, "BlockFeed: Home tap gave up after ${attempt + 1} attempt(s)")
         }
@@ -1362,6 +1372,7 @@ class WhitelistAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacks(pressRetryRunnable)
         mainHandler.removeCallbacks(openFeedEvalRunnable)
         mainHandler.removeCallbacks(feedSnapRunnable)
         mainHandler.removeCallbacks(backVerifyRunnable)
