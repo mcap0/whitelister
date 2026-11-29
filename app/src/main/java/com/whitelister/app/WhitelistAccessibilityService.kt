@@ -97,6 +97,10 @@ class WhitelistAccessibilityService : AccessibilityService() {
         /** Second-chance delay when the first open-eval found the feed still rendering. */
         private const val BLOCK_FEED_OPEN_RETRY_MS = 1200L
 
+        /** Home-tap retries when the bottom bar is hidden mid-scroll (see fallbackPressHome). */
+        private const val BLOCK_FEED_PRESS_RETRIES = 4
+        private const val BLOCK_FEED_PRESS_RETRY_MS = 150L
+
         /** Minimum gap between open-evaluation presses: one snap-back per surface appearance. */
         private const val BLOCK_FEED_OPEN_MIN_INTERVAL_MS = 2500L
 
@@ -185,9 +189,6 @@ class WhitelistAccessibilityService : AccessibilityService() {
     private var sawTopSinceBlockPress = false
     private var lastBlockFeedPressAt = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val pressHomeRunnable = Runnable {
-        pressHome()
-    }
     private val openFeedEvalRunnable = Runnable {
         evaluateBlockFeedOnOpen()
     }
@@ -584,13 +585,13 @@ class WhitelistAccessibilityService : AccessibilityService() {
         feedSnapper.start(node)
     }
 
-    private fun fallbackPressHome() {
+    private fun fallbackPressHome(attempt: Int = 0) {
         val now = System.currentTimeMillis()
         // If we last pressed Home, IG is still mid pull-to-refresh (tray hidden): wait for the
         // tray to be seen at top again -- or for the hard settle timeout -- before pressing
         // again, otherwise every scroll event during the reload re-presses → refresh loop.
         // (The no-reload scroll-back is NOT gated: it cannot loop.)
-        if (!sawTopSinceBlockPress && now - lastBlockFeedPressAt < BLOCK_FEED_BOUNCE_SETTLE_MS) {
+        if (attempt == 0 && !sawTopSinceBlockPress && now - lastBlockFeedPressAt < BLOCK_FEED_BOUNCE_SETTLE_MS) {
             if (BuildConfig.DEBUG) Log.d(TAG, "BlockFeed: refresh-settle guard, skip Home tap")
             return
         }
@@ -600,10 +601,32 @@ class WhitelistAccessibilityService : AccessibilityService() {
             return
         }
         lastBlockFeedAt = now
-        lastBlockFeedPressAt = now
-        sawTopSinceBlockPress = false
-        mainHandler.removeCallbacks(pressHomeRunnable)
-        mainHandler.post(pressHomeRunnable)
+        if (pressHome()) {
+            // Only a press that actually happened starts the refresh-settle guard. Recording it
+            // for a press that found no Home tab locked every retry out for 2s (the bug where the
+            // feed then simply stayed scrolled down).
+            lastBlockFeedPressAt = now
+            sawTopSinceBlockPress = false
+            return
+        }
+        // The Home tab is missing from the tree while the feed is scrolled (the bottom bar is
+        // hidden mid-scroll). Retry a few times while the feed is still on screen, so the snap
+        // lands once the bar reappears instead of being dropped.
+        if (attempt < BLOCK_FEED_PRESS_RETRIES && isFeedStillShown()) {
+            mainHandler.postDelayed({ fallbackPressHome(attempt + 1) }, BLOCK_FEED_PRESS_RETRY_MS)
+        } else if (BuildConfig.DEBUG) {
+            Log.d(TAG, "BlockFeed: Home tap gave up after ${attempt + 1} attempt(s)")
+        }
+    }
+
+    /** True while the Home feed list is visible (the user has not left the feed). */
+    private fun isFeedStillShown(): Boolean {
+        val root = getRootInActiveWindow() ?: return false
+        try {
+            return isFeedListVisible(root, 0)
+        } finally {
+            root.recycle()
+        }
     }
 
     private fun feedAtTopNow(): Boolean {
@@ -983,26 +1006,31 @@ class WhitelistAccessibilityService : AccessibilityService() {
         return null
     }
 
-    /** Click the bottom-nav Home tab so the feed snaps back to the top. */
-    private fun pressHome() {
+    /**
+     * Click the bottom-nav Home tab so the feed snaps back to the top. Returns true only when the
+     * tab was found and the click was accepted.
+     */
+    private fun pressHome(): Boolean {
         try {
             val root = getRootInActiveWindow()
             if (root == null) {
                 if (BuildConfig.DEBUG) Log.d(TAG, "BlockFeed: press skipped, no active window")
-                return
+                return false
             }
             val homeTab = findFeedTab(root, 0)
             if (homeTab == null) {
                 if (BuildConfig.DEBUG) Log.d(TAG, "BlockFeed: Home button not found")
                 root.recycle()
-                return
+                return false
             }
             val clicked = homeTab.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             if (BuildConfig.DEBUG) Log.d(TAG, "BlockFeed: pressed Home -> snap to top (reload accepted) clicked=$clicked")
             homeTab.recycle()
             root.recycle()
+            return clicked
         } catch (e: Exception) {
             if (BuildConfig.DEBUG) Log.e(TAG, "pressHome error", e)
+            return false
         }
     }
 
@@ -1334,7 +1362,6 @@ class WhitelistAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
-        mainHandler.removeCallbacks(pressHomeRunnable)
         mainHandler.removeCallbacks(openFeedEvalRunnable)
         mainHandler.removeCallbacks(feedSnapRunnable)
         mainHandler.removeCallbacks(backVerifyRunnable)
