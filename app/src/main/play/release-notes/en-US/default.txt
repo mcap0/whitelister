@@ -1,1 +1,1 @@
-New: choose how long a block lasts once your free time runs out, from 1 to 24 hours. The timer starts when the free time is used up, then your free minutes are back. Each feature shows when its block ends.
+Fix: Block Feed now reliably snaps the Instagram feed back to the top when the bottom bar is hidden while scrolling.
