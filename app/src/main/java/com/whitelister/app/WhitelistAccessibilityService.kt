@@ -20,6 +20,8 @@ class WhitelistAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "WhitelistService"
         private const val ACTION_DUMP = "com.whitelister.app.DUMP"
+        /** Debug builds: logs whether the Home feed / Explore grid is at its top (for tests). */
+        private const val ACTION_STATE = "com.whitelister.app.STATE"
 
         private const val CLIPS_PAGER_ID = "com.instagram.android:id/clips_viewer_view_pager"
         private const val FEED_LIST_ID = "android:id/list"
@@ -150,6 +152,23 @@ class WhitelistAccessibilityService : AccessibilityService() {
         private const val SNAP_INSIST_MS = 1200L
         private const val SNAP_INSIST_PUSHES = 3
 
+        /**
+         * A finger on the screen cancels every programmatic scroll, so a snap can end short of the
+         * top. It is then re-checked this soon and resumed until the list really is at its top:
+         * as soon as the finger stops moving (held still, or lifted without a fling) the pull wins.
+         */
+        private const val SNAP_RECHECK_MS = 250L
+        /** After a tab tap, Instagram's own jump to the top (and reload) gets this long first. */
+        private const val SNAP_RECHECK_AFTER_TAP_MS = 700L
+        /**
+         * RecyclerView refuses accessibility scrolls while its adapter has pending updates, which
+         * Instagram's feed has almost constantly: a refused step is retried, and only this many
+         * refusals in a row (while not at the top) count as the list refusing to scroll.
+         */
+        private const val SNAP_REFUSED_STEPS = 5
+        /** Safety cap on resumes in a row that never reach the top (stops a pathological loop). */
+        private const val SNAP_MAX_RESUMES = 40
+
         private const val SEARCH_TAB_RESNAP_MIN_MS = 1500L
 
         /** Throttle for Block Explore's scroll handling. */
@@ -157,6 +176,9 @@ class WhitelistAccessibilityService : AccessibilityService() {
 
         private const val SEARCH_TAB_ID = "com.instagram.android:id/search_tab"
         private const val FEED_LIST_ALT_ID = "com.instagram.android:id/swipeable_nav_view_pager_inner_recycler_view"
+        /** The Explore recommendations grid on the Search tab (IG 457). */
+        private const val EXPLORE_GRID_ID = "com.instagram.android:id/recycler_view"
+        private const val IG_PACKAGE = "com.instagram.android"
     }
 
     // --- Reels-blocking state machine (empirical, source-based) ---
@@ -206,6 +228,7 @@ class WhitelistAccessibilityService : AccessibilityService() {
     private val feedSnapper = TopSnapper(
         label = "BlockFeed",
         isAtTop = { feedAtTopNow() },
+        findScrolledList = { findScrolledFeed() },
         onFailed = { fallbackPressHome() },
         onInsist = { fallbackPressHome() }
     )
@@ -213,9 +236,12 @@ class WhitelistAccessibilityService : AccessibilityService() {
     // --- Block Explore state ---
     private var lastBlockExploreAt = 0L
     private var lastSearchTabPressAt = 0L
+    // The list the Explore snap last worked on (grid or opened post feed), for its re-check.
+    private var exploreList: AccessibilityNodeInfo? = null
     private val exploreSnapper = TopSnapper(
         label = "BlockExplore",
         isAtTop = null,
+        findScrolledList = { findScrolledExplore() },
         onFailed = null,
         onInsist = { pressSearchTab() }
     )
@@ -239,6 +265,8 @@ class WhitelistAccessibilityService : AccessibilityService() {
                 lastTreeDump = 0L
                 dumpTree("ADB")
                 facebook.dump("ADB")
+            } else if (intent.action == ACTION_STATE) {
+                logFeedState()
             }
         }
     }
@@ -262,8 +290,9 @@ class WhitelistAccessibilityService : AccessibilityService() {
         // the receiver must be exported to be reachable from adb, so release builds (where the
         // dumps are no-ops anyway) do not register it at all.
         if (BuildConfig.DEBUG) {
+            val filter = IntentFilter(ACTION_DUMP).apply { addAction(ACTION_STATE) }
             ContextCompat.registerReceiver(
-                this, dumpReceiver, IntentFilter(ACTION_DUMP), ContextCompat.RECEIVER_EXPORTED
+                this, dumpReceiver, filter, ContextCompat.RECEIVER_EXPORTED
             )
             Log.d(TAG, "Service connected")
         }
@@ -536,11 +565,11 @@ class WhitelistAccessibilityService : AccessibilityService() {
             return
         }
         if (now - lastBlockFeedAt < BLOCK_FEED_THROTTLE_MS) return
-        // Never hijack scrolls inside the full-screen reel viewer (comments sheet, DM list reels,
-        // etc.) -- the clips pager is already handled by reels blocking.
-        if (isClipsViewerOpen()) return
         val root = getRootInActiveWindow() ?: return
         try {
+            // Never hijack scrolls inside the full-screen reel viewer (comments sheet, DM list reels,
+            // etc.) -- the clips pager is already handled by reels blocking.
+            if (isReelViewerShown(root)) return
             // Only engage on the Home feed tab. On Search/Reels/Shop/Profile the user must be free
             // to scroll. Fall back to "assume Home" when no bottom tab is reported selected yet
             // (IG's cold-start state) -- but only when the actual Home feed is on screen, so a
@@ -570,7 +599,9 @@ class WhitelistAccessibilityService : AccessibilityService() {
             root.recycle()
         }
         lastBlockFeedAt = now
-        pendingFeedNode = if (isVerticalList(src)) src else null
+        // Pull back the feed list itself: another vertical list scrolled on the Home tab (a
+        // comment sheet) reaching ITS top says nothing about the feed's position.
+        pendingFeedNode = if (isFeedListId(src.viewIdResourceName) && isVerticalList(src)) src else null
         // Act right away: a scroll-back that starts late loses to the user's scrolling. If it
         // starts mid-drag, the finger wins until release and the next steps take over.
         mainHandler.removeCallbacks(feedSnapRunnable)
@@ -590,7 +621,36 @@ class WhitelistAccessibilityService : AccessibilityService() {
         feedSnapper.start(node)
     }
 
-    private fun fallbackPressHome(attempt: Int = 0) {
+    private fun isFeedListId(id: String?): Boolean = id == FEED_LIST_ID || id == FEED_LIST_ALT_ID
+
+    /**
+     * Block Feed's re-check (after a snap the finger cut short, and once a second from the usage
+     * ticker): the Home feed list when the block is on and the feed is scrolled away from its
+     * top, or null when there is nothing to pull back.
+     */
+    private fun findScrolledFeed(): AccessibilityNodeInfo? {
+        if (!PreferencesManager.shouldBlock(this, IgSurface.FEED)) return null
+        val root = getRootInActiveWindow() ?: return null
+        try {
+            if (root.packageName?.toString() != IG_PACKAGE) return null
+            if (isReelViewerShown(root)) return null
+            if (!isOnHomeTabGivenSelection(root) || !isHomeFeedRendered(root)) return null
+            if (findStoriesTray(root, 0) || isFeedListAtTop(root)) {
+                sawTopSinceBlockPress = true
+                return null
+            }
+            return findFeedListNode(root)
+        } finally {
+            root.recycle()
+        }
+    }
+
+    /**
+     * Taps the Home tab (Instagram jumps to the top and reloads). Returns true only when a tap
+     * was made: the refresh guard, an already-at-top feed or a hidden tab bar make no tap, and
+     * then the caller must keep pulling the list back itself instead of giving up.
+     */
+    private fun fallbackPressHome(attempt: Int = 0): Boolean {
         // A new fallback supersedes any retry still pending from an earlier one.
         mainHandler.removeCallbacks(pressRetryRunnable)
         val now = System.currentTimeMillis()
@@ -602,12 +662,12 @@ class WhitelistAccessibilityService : AccessibilityService() {
         // only if some other path pressed Home meanwhile (refresh in progress -- don't re-press).
         if (!sawTopSinceBlockPress && now - lastBlockFeedPressAt < BLOCK_FEED_BOUNCE_SETTLE_MS) {
             if (BuildConfig.DEBUG) Log.d(TAG, "BlockFeed: refresh-settle guard, skip Home tap")
-            return
+            return false
         }
         if (feedAtTopNow()) {
             sawTopSinceBlockPress = true
             if (BuildConfig.DEBUG) Log.d(TAG, "BlockFeed: already at top, skip Home tap")
-            return
+            return false
         }
         lastBlockFeedAt = now
         if (pressHome()) {
@@ -616,7 +676,7 @@ class WhitelistAccessibilityService : AccessibilityService() {
             // feed then simply stayed scrolled down).
             lastBlockFeedPressAt = now
             sawTopSinceBlockPress = false
-            return
+            return true
         }
         // The Home tab is missing from the tree while the feed is scrolled (the bottom bar is
         // hidden mid-scroll). Retry a few times while the feed is still on screen, so the snap
@@ -627,6 +687,7 @@ class WhitelistAccessibilityService : AccessibilityService() {
         } else if (BuildConfig.DEBUG) {
             Log.d(TAG, "BlockFeed: Home tap gave up after ${attempt + 1} attempt(s)")
         }
+        return false
     }
 
     /** True while the Home feed list is visible (the user has not left the feed). */
@@ -651,6 +712,10 @@ class WhitelistAccessibilityService : AccessibilityService() {
     /** The visible Home feed list (android:id/list or IG's swipeable nav inner recycler). */
     private fun findFeedListNode(): AccessibilityNodeInfo? {
         val root = getRootInActiveWindow() ?: return null
+        return findFeedListNode(root)
+    }
+
+    private fun findFeedListNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         for (id in listOf(FEED_LIST_ID, FEED_LIST_ALT_ID)) {
             val nodes = root.findAccessibilityNodeInfosByViewId(id) ?: continue
             val match = nodes.firstOrNull { it.isVisibleToUser && it.isScrollable && isVerticalList(it) }
@@ -706,16 +771,55 @@ class WhitelistAccessibilityService : AccessibilityService() {
         }
         if (now - lastBlockExploreAt < BLOCK_EXPLORE_THROTTLE_MS) return
         if (!isVerticalList(src) || !canScrollBackward(src)) return
-        if (isClipsViewerOpen()) return
         val root = getRootInActiveWindow() ?: return
         try {
+            // Scanned on this root, NOT via isClipsViewerOpen(): that throttled check answers
+            // "viewer open" for 400ms after every call, and Block Feed calls it first on every
+            // scroll -- so while both blocks were active, Explore never acted at all.
+            if (isReelViewerShown(root)) return
             if (!isExploreSurface(root)) return
         } finally {
             root.recycle()
         }
         lastBlockExploreAt = now
+        exploreList = src
         if (BuildConfig.DEBUG) Log.d(TAG, "BlockExplore: scrolling explore back to top id=${src.viewIdResourceName}")
         exploreSnapper.start(src)
+    }
+
+    /**
+     * Block Explore's re-check: the list last pulled back on the Explore surface (the grid, or
+     * the post feed opened from it), else the grid itself, when the block is on and the list is
+     * away from its top; null when there is nothing to pull back.
+     */
+    private fun findScrolledExplore(): AccessibilityNodeInfo? {
+        if (!PreferencesManager.shouldBlock(this, IgSurface.EXPLORE)) return null
+        val root = getRootInActiveWindow() ?: return null
+        try {
+            if (root.packageName?.toString() != IG_PACKAGE) return null
+            if (isReelViewerShown(root)) return null
+            if (!isExploreSurface(root)) return null
+            val last = exploreList?.takeIf { it.refresh() && it.isVisibleToUser && isVerticalList(it) }
+            val list = last ?: findExploreGrid(root) ?: return null
+            return if (canScrollBackward(list)) list else null
+        } finally {
+            root.recycle()
+        }
+    }
+
+    /** The visible Explore recommendations grid. */
+    private fun findExploreGrid(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
+        root.findAccessibilityNodeInfosByViewId(EXPLORE_GRID_ID)
+            ?.firstOrNull { it.isVisibleToUser && isVerticalList(it) }
+
+    /**
+     * Feed/Explore guard: a full-screen reel is on screen ([root] is scanned, no throttle). Also
+     * records the viewer's absence for the Reels blocker, as the shared check it replaces did.
+     */
+    private fun isReelViewerShown(root: AccessibilityNodeInfo): Boolean {
+        val shown = isFullscreenClipsPager(root, 0)
+        if (!shown) lastViewerAbsentAt = System.currentTimeMillis()
+        return shown
     }
 
     private fun canScrollBackward(node: AccessibilityNodeInfo): Boolean =
@@ -829,15 +933,26 @@ class WhitelistAccessibilityService : AccessibilityService() {
     /**
      * Scrolls one list back to its top with rapid ACTION_SCROLL_BACKWARD steps. This is a
      * programmatic scroll, so unlike re-tapping the Home tab it never triggers pull-to-refresh.
-     * Stops as soon as the list refuses to scroll further (RecyclerView returns false at its
-     * top), or after SNAP_MAX_STEPS. New user scrolls while running call [kick], which keeps it
-     * going. [onFailed] runs when the list never moved at all, or got stuck short of the top.
+     * New user scrolls while running call [kick], which keeps it going; a user who keeps pushing
+     * gets the instant tab tap ([onInsist]). [onFailed] runs when the list refuses to move.
+     *
+     * A finger on the screen beats every programmatic scroll: RecyclerView drops its smooth
+     * scroll as soon as the finger moves. So a snap often ends short of the top, and it must never
+     * be left there: the top is verified (never assumed from a refused step), a tap that could
+     * not be made keeps the pull going, and every snap that ends away from the top is re-checked
+     * after SNAP_RECHECK_MS and resumed ([findScrolledList]) until the list is really at its top
+     * or the surface is gone. Without this, holding the finger down (or lifting it without a
+     * fling, which emits no scroll event) left the feed wherever the user had dragged it.
      */
     private inner class TopSnapper(
         private val label: String,
+        /** Surface-level at-top test; null: the list refusing to scroll back means top. */
         private val isAtTop: (() -> Boolean)?,
+        /** The list to pull back while its surface is blocked and scrolled down, else null. */
+        private val findScrolledList: () -> AccessibilityNodeInfo?,
         private val onFailed: (() -> Unit)?,
-        private val onInsist: (() -> Unit)?
+        /** The instant tab tap; false when none was made (refresh guard, rate limit, no tab). */
+        private val onInsist: (() -> Boolean)?
     ) {
         private var target: AccessibilityNodeInfo? = null
         private var startedAt = 0L
@@ -845,18 +960,29 @@ class WhitelistAccessibilityService : AccessibilityService() {
         private var steps = 0
         private var moves = 0
         private var stuckSteps = 0
+        private var refusedSteps = 0
+        private var resumes = 0
+        private var recheckPending = false
         private var lastSignature: String? = null
         private val stepRunnable = Runnable { step() }
+        private val recheckRunnable = Runnable {
+            recheckPending = false
+            recheck()
+        }
 
         fun isRunning(): Boolean = target != null
 
-        fun start(node: AccessibilityNodeInfo) {
+        /** Starts a snap for a scroll the user made ([resumed] = false) or a re-check. */
+        fun start(node: AccessibilityNodeInfo, resumed: Boolean = false) {
+            if (!resumed) resumes = 0
+            cancelRecheck()
             target = node
             startedAt = System.currentTimeMillis()
             pushes = 0
             steps = 0
             moves = 0
             stuckSteps = 0
+            refusedSteps = 0
             lastSignature = null
             mainHandler.removeCallbacks(stepRunnable)
             step()
@@ -865,37 +991,70 @@ class WhitelistAccessibilityService : AccessibilityService() {
         /**
          * A scroll arrived while snapping (ours or the user's): grant a fresh step budget. If the
          * user is clearly fighting it -- downward scrolls, or a snap that has not reached the
-         * top after SNAP_INSIST_MS -- hand over to [onInsist] (the instant tab tap).
+         * top after SNAP_INSIST_MS -- hand over to [onInsist] (the instant tab tap). When no tap
+         * can be made right now, the pull simply goes on (it used to stop here for good).
          */
         fun kick(deltaY: Int) {
             steps = 0
             stuckSteps = 0
             if (deltaY > 0) pushes++
-            val fighting = System.currentTimeMillis() - startedAt
+            val now = System.currentTimeMillis()
+            val fighting = now - startedAt
             if (onInsist != null && (pushes >= SNAP_INSIST_PUSHES || fighting >= SNAP_INSIST_MS)) {
-                finish("user insists (pushes=$pushes, ${fighting}ms) -> tab tap")
-                mainHandler.removeCallbacks(stepRunnable)
-                onInsist.invoke()
+                if (onInsist.invoke()) {
+                    val why = if (pushes >= SNAP_INSIST_PUSHES) "user insists" else "snap too slow"
+                    finish("$why (pushes=$pushes, ${fighting}ms) -> tab tap", SNAP_RECHECK_AFTER_TAP_MS)
+                } else {
+                    if (BuildConfig.DEBUG) Log.d(TAG, "$label: user insists, no tab tap possible -> keep pulling back")
+                    pushes = 0
+                    startedAt = now
+                }
             }
+        }
+
+        /**
+         * Safety net, from the usage ticker while the surface is on screen: resumes a snap that
+         * ended short of the top if no re-check is already on its way.
+         */
+        fun watch() {
+            if (target != null || recheckPending) return
+            recheck()
         }
 
         fun cancel() {
             mainHandler.removeCallbacks(stepRunnable)
+            cancelRecheck()
             target = null
         }
 
         private fun step() {
             val node = target ?: return
-            val moved = node.refresh() && node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
+            val alive = node.refresh()
+            val moved = alive && node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
             if (!moved) {
-                if (moves == 0 && isAtTop?.invoke() == false) {
-                    finish("list refused to scroll")
-                    onFailed?.invoke()
-                } else {
-                    finish("reached top after $moves step(s)")
+                // RecyclerView also refuses while its adapter has pending updates (Instagram's
+                // feed nearly always has some): only call it the top when the top is confirmed.
+                if (isAtTopNow(node, alive)) {
+                    resumes = 0
+                    finish("reached top after $moves step(s)", recheckMs = 0)
+                    return
                 }
+                if (!alive) {
+                    // The list's view was replaced (reload, re-layout): the re-check finds the
+                    // new one. Not a refusal -- no tab tap (and no reload) for this.
+                    finish("list view replaced after $moves step(s), re-finding it", SNAP_RECHECK_MS)
+                    return
+                }
+                refusedSteps++
+                if (refusedSteps >= SNAP_REFUSED_STEPS) {
+                    finish("list refused to scroll (moves=$moves)", SNAP_RECHECK_MS)
+                    onFailed?.invoke()
+                    return
+                }
+                mainHandler.postDelayed(stepRunnable, SNAP_STEP_MS)
                 return
             }
+            refusedSteps = 0
             steps++
             moves++
             // performAction can report success while the list does not move (IG intercepting the
@@ -905,12 +1064,38 @@ class WhitelistAccessibilityService : AccessibilityService() {
             stuckSteps = if (sig != null && sig == lastSignature) stuckSteps + 1 else 0
             lastSignature = sig
             if (stuckSteps >= SNAP_STUCK_STEPS || steps >= SNAP_MAX_STEPS) {
-                val atTop = isAtTop?.invoke() ?: !canScrollBackward(node)
-                finish("stopped after $moves step(s), stuck=$stuckSteps atTop=$atTop")
-                if (!atTop) onFailed?.invoke()
+                val atTop = isAtTopNow(node, true)
+                finish("stopped after $moves step(s), stuck=$stuckSteps atTop=$atTop",
+                    if (atTop) 0 else SNAP_RECHECK_MS)
+                if (atTop) resumes = 0 else onFailed?.invoke()
                 return
             }
             mainHandler.postDelayed(stepRunnable, SNAP_STEP_MS)
+        }
+
+        private fun isAtTopNow(node: AccessibilityNodeInfo, alive: Boolean): Boolean =
+            isAtTop?.invoke() ?: (alive && node.refresh() && !canScrollBackward(node))
+
+        /** The snap ended away from the top (or a tap was made): pull again if still needed. */
+        private fun recheck() {
+            if (target != null) return
+            val node = findScrolledList()
+            if (node == null) {
+                resumes = 0
+                return
+            }
+            if (resumes >= SNAP_MAX_RESUMES) {
+                if (BuildConfig.DEBUG) Log.d(TAG, "$label: still not at top after $resumes resumes, waiting for the next scroll")
+                return
+            }
+            resumes++
+            if (BuildConfig.DEBUG) Log.d(TAG, "$label: still scrolled down, resuming the snap (#$resumes)")
+            start(node, resumed = true)
+        }
+
+        private fun cancelRecheck() {
+            mainHandler.removeCallbacks(recheckRunnable)
+            recheckPending = false
         }
 
         /** Position fingerprint of the list: its first few children's bounds. */
@@ -927,9 +1112,16 @@ class WhitelistAccessibilityService : AccessibilityService() {
             return sb.toString()
         }
 
-        private fun finish(why: String) {
+        /** Ends this snap; [recheckMs] > 0 schedules the re-check that resumes it if needed. */
+        private fun finish(why: String, recheckMs: Long) {
             if (BuildConfig.DEBUG) Log.d(TAG, "$label: snap done -- $why")
+            mainHandler.removeCallbacks(stepRunnable)
             target = null
+            cancelRecheck()
+            if (recheckMs > 0) {
+                recheckPending = true
+                mainHandler.postDelayed(recheckRunnable, recheckMs)
+            }
         }
     }
 
@@ -1046,17 +1238,22 @@ class WhitelistAccessibilityService : AccessibilityService() {
 
     /**
      * Block Explore's insist fallback: re-tapping the selected Search tab makes Instagram jump
-     * the Explore grid back to the top instantly.
+     * the Explore grid back to the top instantly. Returns true only when a tap was made (it is
+     * rate-limited); otherwise the snap keeps pulling the grid back itself.
      */
-    private fun pressSearchTab() {
+    private fun pressSearchTab(): Boolean {
         val now = System.currentTimeMillis()
-        if (now - lastSearchTabPressAt < SEARCH_TAB_RESNAP_MIN_MS) return
-        lastSearchTabPressAt = now
-        lastBlockExploreAt = now
-        val root = getRootInActiveWindow() ?: return
+        if (now - lastSearchTabPressAt < SEARCH_TAB_RESNAP_MIN_MS) return false
+        val root = getRootInActiveWindow() ?: return false
         val tab = root.findAccessibilityNodeInfosByViewId(SEARCH_TAB_ID)?.firstOrNull()
         val clicked = tab?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false
+        root.recycle()
+        if (clicked) {
+            lastSearchTabPressAt = now
+            lastBlockExploreAt = now
+        }
         if (BuildConfig.DEBUG) Log.d(TAG, "BlockExplore: pressed Search tab -> jump to top clicked=$clicked")
+        return clicked
     }
 
     /** Finds the bottom-nav Home tab node (com.instagram.android:id/feed_tab). */
@@ -1151,6 +1348,14 @@ class WhitelistAccessibilityService : AccessibilityService() {
                 }
                 if (surface != null) {
                     pendingUsageMs[surface] = (pendingUsageMs[surface] ?: 0L) + elapsed
+                }
+                // Backstop for the scroll-driven blocks: a feed/grid left scrolled down (the
+                // limit just ran out mid-feed, or the finger stopped right after a snap gave
+                // way and no scroll event followed) is pulled back within a second.
+                when (surface) {
+                    IgSurface.FEED -> feedSnapper.watch()
+                    IgSurface.EXPLORE -> exploreSnapper.watch()
+                    else -> {}
                 }
             } catch (e: Exception) {
                 if (BuildConfig.DEBUG) Log.e(TAG, "usageTick error", e)
@@ -1315,6 +1520,27 @@ class WhitelistAccessibilityService : AccessibilityService() {
             src.recycle()
         }
         if (BuildConfig.DEBUG) Log.d(TAG, sb.toString())
+    }
+
+    /** Debug: one log line with the Home feed / Explore grid position (for device tests). */
+    private fun logFeedState() {
+        if (!BuildConfig.DEBUG) return
+        val root = getRootInActiveWindow()
+        if (root == null) {
+            Log.d(TAG, "STATE root=null")
+            return
+        }
+        try {
+            val home = isOnHomeTabGivenSelection(root) && isHomeFeedRendered(root)
+            val feedTop = findStoriesTray(root, 0) || isFeedListAtTop(root)
+            val grid = findExploreGrid(root)
+            Log.d(TAG, "STATE pkg=${root.packageName} home=$home feedTop=$feedTop " +
+                    "explore=${isBottomTabSelected(root, SEARCH_TAB_ID)} " +
+                    "gridTop=${grid?.let { !canScrollBackward(it) }} " +
+                    "feedSnap=${feedSnapper.isRunning()} exploreSnap=${exploreSnapper.isRunning()}")
+        } finally {
+            root.recycle()
+        }
     }
 
     private var lastTreeDump = 0L
