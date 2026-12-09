@@ -274,6 +274,7 @@ Auto-advance (FB plays the next reel when one ends, "Prossimo video") is a page 
 - **Versioning**: `dev` uses the next minor (`1.1.x`) and a `versionCode` kept **higher** than `main` so a dev APK can overwrite the production app when sideloaded for testing (option A). After merging `dev → main`, bump `main`'s `versionCode`/`versionName` and cut a stable release.
 - New features start at `1.2.1` on `dev` (`v1.2.0` is the current build on `main`).
 - Build: `./gradlew assembleDebug` (set `JAVA_HOME`/`ANDROID_HOME` first). For Play Store a signed AAB is required (`bundleRelease`).
+- **v1.7.2 (Dec 2026, versionCode 45):** Block Explore works while Block Feed is also blocking; the feed/Explore snap-back is re-checked until the list is really at the top (see "Block Feed / Explore: finger-down fix").
 - **v1.5.0 (Nov 2026, versionCode 40):** Facebook Remove Reels + Play compliance restored (in-app disclosure/consent, in-app privacy policy, service gated on consent, runtime scope limited to Instagram + Facebook, debug-only dump receiver). See "Play Store Compliance" below.
 - **Current state:** `main` is at **v1.2.0** (versionCode 33) — target Android 16 (API 36), minSdk Android 6.0 (API 23), AGP 8.9.2 (Play requires API 36 target to keep publishing from 31 Aug 2026). Includes the in-app browser guard from v1.1.2. Production still needs the Play closed-test run (≥12 testers × 14 days). `dev` is **aligned with main at v1.2.0** (versionCode 33); when feature work starts on `dev` again, bump it above `main` (e.g. versionName `1.2.1-dev1`, versionCode 34).
 

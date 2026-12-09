@@ -1,1 +1,1 @@
-Fix: Block Feed now reliably snaps the Instagram feed back to the top when the bottom bar is hidden while scrolling.
+Fixes: Block Explore now works when Block Feed is also blocking (before, Explore was never blocked then). Keeping a finger on the screen no longer holds the Instagram feed or Explore grid away from the top: the list is pulled back until it is really at the top, also right when the free time runs out mid-feed.
