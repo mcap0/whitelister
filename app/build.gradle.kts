@@ -22,8 +22,8 @@ android {
         applicationId = "com.whitelister.app"
 minSdk = 23
         targetSdk = 36
-        versionCode = 44
-        versionName = "1.7.1"
+        versionCode = 45
+        versionName = "1.7.2"
     }
 
     signingConfigs {
