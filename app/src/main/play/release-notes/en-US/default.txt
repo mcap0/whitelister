@@ -1,1 +1,1 @@
-Fixes: Block Explore now works when Block Feed is also blocking (before, Explore was never blocked then). Keeping a finger on the screen no longer holds the Instagram feed or Explore grid away from the top: the list is pulled back until it is really at the top, also right when the free time runs out mid-feed.
+New: "Not even one" option in Remove Reels (Instagram and Facebook). Turn it on and reels close as soon as they open, instead of letting you watch one. On Instagram the Reels tab switches back to Home. Free time still applies.
