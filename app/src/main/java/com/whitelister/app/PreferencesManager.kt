@@ -41,6 +41,7 @@ object PreferencesManager {
      * kept a per-day counter under "_used_ms"/"_used_day"; new keys so it starts clean.)
      */
     private const val SUFFIX_USED_MS = "_period_used_ms"
+    private const val SUFFIX_NO_WATCH = "_no_watch"
     /** Epoch millis at which the surface's free time ran out and its block started (0 = not). */
     private const val SUFFIX_BLOCKED_AT = "_blocked_at"
 
@@ -101,6 +102,18 @@ object PreferencesManager {
 
     fun setFbBlockFeedEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_FB_BLOCK_FEED, enabled).apply()
+    }
+
+    /**
+     * "Not even one" option of Remove Reels ([IgSurface.REELS] / [IgSurface.FB_REELS]): the
+     * reel viewer is closed as soon as it opens instead of on the first swipe. Stored as
+     * "<surface>_no_watch"; only meaningful while the surface's Remove Reels is on.
+     */
+    fun isNoReelsEnabled(context: Context, surface: IgSurface): Boolean =
+        prefs(context).getBoolean(surface.key + SUFFIX_NO_WATCH, false)
+
+    fun setNoReelsEnabled(context: Context, surface: IgSurface, enabled: Boolean) {
+        prefs(context).edit().putBoolean(surface.key + SUFFIX_NO_WATCH, enabled).apply()
     }
 
     /** True when any Facebook feature is on (Facebook is handled and metered only then). */

@@ -46,6 +46,8 @@ class FacebookReelsBlocker(private val service: AccessibilityService) {
 
         /** Throttle for the tree scans that recognise the pager before the first swipe. */
         private const val SCAN_THROTTLE_MS = 500L
+        /** Shorter scan throttle in "not even one" mode, so an opened reel closes quickly. */
+        private const val SCAN_THROTTLE_NO_REELS_MS = 250L
 
         /**
          * A scroll showing two items must move at least this far (px) to count as a swipe. Real
@@ -88,7 +90,9 @@ class FacebookReelsBlocker(private val service: AccessibilityService) {
                 scan("window")
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                if (SystemClock.uptimeMillis() - lastScanAt >= SCAN_THROTTLE_MS) scan("content")
+                val throttle = if (PreferencesManager.isNoReelsEnabled(service, IgSurface.FB_REELS))
+                    SCAN_THROTTLE_NO_REELS_MS else SCAN_THROTTLE_MS
+                if (SystemClock.uptimeMillis() - lastScanAt >= throttle) scan("content")
             }
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> onScroll(event)
         }
@@ -109,6 +113,7 @@ class FacebookReelsBlocker(private val service: AccessibilityService) {
             // the reel still on screen, if enough of it is left to show the rail.
             if (!isReelPager(src)) return
             remember(src, "scroll")
+            if (closeIfNoReels("scroll")) return
         }
         if (current != src) {
             current = src
@@ -162,6 +167,23 @@ class FacebookReelsBlocker(private val service: AccessibilityService) {
         if (root.packageName?.toString() != PACKAGE) return
         val pager = findReelPager(root, 0) ?: return
         remember(pager, reason)
+        closeIfNoReels(reason)
+    }
+
+    /**
+     * "Not even one" mode: a reel pager is on screen -> BACK right away (Reels tab -> Home,
+     * immersive viewer -> closed). Returns true when it went back.
+     */
+    private fun closeIfNoReels(reason: String): Boolean {
+        if (!PreferencesManager.isNoReelsEnabled(service, IgSurface.FB_REELS)) return false
+        if (SystemClock.uptimeMillis() - lastBackAt < BACK_COOLDOWN_MS) return false
+        if (!PreferencesManager.shouldBlock(service, IgSurface.FB_REELS)) return false
+        if (BuildConfig.DEBUG) Log.d(TAG, "NoReels: reel pager open ($reason) -> BACK")
+        service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        lastBackAt = SystemClock.uptimeMillis()
+        current = null
+        baseline = -1
+        return true
     }
 
     private fun remember(pager: AccessibilityNodeInfo, reason: String) {

@@ -1,6 +1,6 @@
 # Whitelister Privacy Policy
 
-Last updated: 20 November 2026
+Last updated: 14 December 2026
 
 Whitelister is an open-source Android app that helps you spend less time on Instagram and
 Facebook by blocking the endless-scroll features you choose to block. This policy explains what
@@ -21,7 +21,8 @@ The service does nothing until you accept the in-app disclosure shown on first l
 Only to provide the features you turn on:
 
 - **Remove Reels** (Instagram and Facebook): recognise that you are watching a Reel and perform a
-  back action when you swipe to another one.
+  back action when you swipe to another one, or, with the "Not even one" option, as soon as a Reel opens
+  (on Instagram's Reels tab it taps the Home tab instead).
 - **Block Feed** (Instagram and Facebook): recognise that the Home feed was scrolled below the Stories and
   scroll it back to the top, or tap the Home tab.
 - **Block Explore** (Instagram): recognise that the Explore grid was scrolled and scroll it back

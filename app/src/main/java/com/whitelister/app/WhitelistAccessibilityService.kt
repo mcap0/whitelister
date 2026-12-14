@@ -179,7 +179,19 @@ class WhitelistAccessibilityService : AccessibilityService() {
         /** The Explore recommendations grid on the Search tab (IG 457). */
         private const val EXPLORE_GRID_ID = "com.instagram.android:id/recycler_view"
         private const val IG_PACKAGE = "com.instagram.android"
+        /** "Not even one" reels: throttle for the tree scans on content changes / pager scrolls. */
+        private const val NO_REELS_CHECK_THROTTLE_MS = 200L
+        /**
+         * After closing a reel viewer, wait this long before closing again: the viewer is still
+         * on screen while it animates out, and a second BACK would leave the screen below it
+         * (a DM thread, a profile). A swallowed BACK is retried after this.
+         */
+        private const val NO_REELS_CLOSE_COOLDOWN_MS = 1000L
     }
+
+    // --- "Not even one" reels (Remove Reels sub-option) ---
+    private var lastNoReelsCheckAt = 0L
+    private var lastNoReelsCloseAt = 0L
 
     // --- Reels-blocking state machine (empirical, source-based) ---
     private var clipsActive = false
@@ -315,6 +327,11 @@ class WhitelistAccessibilityService : AccessibilityService() {
         if (pkg != "com.instagram.android") return
         ensureUsageTicker()
 
+        // Remove Reels, "not even one": close the reel viewer the moment it appears. Runs before
+        // (and, when it closes the viewer, instead of) the swipe blocker below, which is left
+        // untouched for the default one-reel mode.
+        if (closeReelViewerIfNoReels(event)) return
+
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 if (BuildConfig.DEBUG) {
@@ -360,6 +377,71 @@ class WhitelistAccessibilityService : AccessibilityService() {
                 onViewScrolled(event)
             }
         }
+    }
+
+    /**
+     * "Not even one" mode of Remove Reels: when the full-screen reel player is on screen, leave
+     * it at once -- the Reels tab by switching to the Home tab, every other reel viewer (feed,
+     * Explore, DM, profile grid) with BACK. Returns true when it closed the viewer.
+     *
+     * Only the reel player (clips_viewer_view_pager) counts: "reel_viewer" ids are Stories in
+     * Instagram's naming and must never be closed here.
+     */
+    private fun closeReelViewerIfNoReels(event: AccessibilityEvent): Boolean {
+        if (!PreferencesManager.isNoReelsEnabled(this, IgSurface.REELS)) return false
+        val isWindow = when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> true
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> false
+            // Only the reel pager's own scrolls (feed/grid scrolls would just cost tree scans).
+            AccessibilityEvent.TYPE_VIEW_SCROLLED ->
+                if (event.source?.viewIdResourceName == CLIPS_PAGER_ID) false else return false
+            else -> return false
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastNoReelsCloseAt < NO_REELS_CLOSE_COOLDOWN_MS) return false
+        if (!isWindow && now - lastNoReelsCheckAt < NO_REELS_CHECK_THROTTLE_MS) return false
+        lastNoReelsCheckAt = now
+        if (!PreferencesManager.shouldBlock(this, IgSurface.REELS)) return false
+        val root = getRootInActiveWindow() ?: return false
+        try {
+            if (root.packageName?.toString() != IG_PACKAGE) return false
+            if (!isReelPlayerShown(root, 0)) return false
+            var closed = false
+            if (isReelTabSelected(root, 0)) {
+                val home = findFeedTab(root, 0)
+                closed = home?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+                home?.recycle()
+                if (BuildConfig.DEBUG) Log.d(TAG, "NoReels: Reels tab open -> Home tab clicked=$closed")
+            }
+            if (!closed) {
+                closed = performGlobalAction(GLOBAL_ACTION_BACK)
+                if (BuildConfig.DEBUG) Log.d(TAG, "NoReels: reel viewer open -> BACK")
+            }
+            lastNoReelsCloseAt = now
+            return closed
+        } catch (e: Exception) {
+            if (BuildConfig.DEBUG) Log.e(TAG, "closeReelViewerIfNoReels error", e)
+            return false
+        } finally {
+            root.recycle()
+        }
+    }
+
+    /** The full-screen reel player (not Stories): a visible fullscreen clips_viewer_view_pager. */
+    private fun isReelPlayerShown(node: AccessibilityNodeInfo?, depth: Int): Boolean {
+        if (node == null || depth > 25) return false
+        if (node.viewIdResourceName == CLIPS_PAGER_ID && node.isVisibleToUser) {
+            val b = Rect()
+            node.getBoundsInScreen(b)
+            if (isNodeFullscreen(b)) return true
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = isReelPlayerShown(child, depth + 1)
+            child.recycle()
+            if (found) return true
+        }
+        return false
     }
 
     private fun onViewScrolled(event: AccessibilityEvent) {

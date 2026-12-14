@@ -426,6 +426,10 @@ private fun FeatureCard(
     val context = LocalContext.current
     var enabled by remember { mutableStateOf(PreferencesManager.isEnabled(context, surface)) }
     var freeMinutes by remember { mutableIntStateOf(PreferencesManager.getFreeMinutes(context, surface)) }
+    val hasNoReelsOption = surface == IgSurface.REELS || surface == IgSurface.FB_REELS
+    var noReels by remember {
+        mutableStateOf(hasNoReelsOption && PreferencesManager.isNoReelsEnabled(context, surface))
+    }
     val usedMinutes = remember(refreshTick, windowHours) {
         (PreferencesManager.getUsedMsToday(context, surface) / 60_000L).toInt()
     }
@@ -439,7 +443,7 @@ private fun FeatureCard(
                 Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    description,
+                    if (enabled && noReels) "Reels close as soon as they open" else description,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -465,6 +469,28 @@ private fun FeatureCard(
                 Spacer(Modifier.height(14.dp))
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
                 Spacer(Modifier.height(12.dp))
+                if (hasNoReelsOption) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Not even one", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                "Don't let me watch any reel",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = noReels,
+                            onCheckedChange = { value ->
+                                noReels = value
+                                PreferencesManager.setNoReelsEnabled(context, surface, value)
+                            },
+                            enabled = serviceEnabled
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
                 Text(
                     "Free time, then blocked for " + hoursLabel(windowHours),
                     style = MaterialTheme.typography.labelLarge,
